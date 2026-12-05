@@ -163,7 +163,7 @@ internal static class FaithfulIntegerSolve
         return orients;
     }
 
-    private static Vector3 Rotate90By(Vector3 q, Vector3 n, int amount) =>
+    internal static Vector3 Rotate90By(Vector3 q, Vector3 n, int amount) =>
         ((amount & 1) != 0 ? Vector3.Cross(n, q) : q) * (amount < 2 ? 1.0 : -1.0);
 
     private static Vector3 MiddlePoint(Vector3 p0, Vector3 n0, Vector3 p1, Vector3 n1)
@@ -191,14 +191,21 @@ internal static class FaithfulIntegerSolve
     // compat_position_extrinsic_index_4: integer lattice indices for the closest pair of grid nodes.
     private static (Vec2i First, Vec2i Second) CompatPositionIndex(
         Vector3 p0, Vector3 n0, Vector3 q0, Vector3 o0,
-        Vector3 p1, Vector3 n1, Vector3 q1, Vector3 o1, double scale)
+        Vector3 p1, Vector3 n1, Vector3 q1, Vector3 o1, double scale) =>
+        CompatPositionIndex(p0, n0, q0, o0, p1, n1, q1, o1, scale, scale);
+
+    // Per-endpoint lattice step (detail sizing); identical to the reference when both scales are equal.
+    private static (Vec2i First, Vec2i Second) CompatPositionIndex(
+        Vector3 p0, Vector3 n0, Vector3 q0, Vector3 o0,
+        Vector3 p1, Vector3 n1, Vector3 q1, Vector3 o1, double scale, double scale1)
     {
         double inv = 1.0 / scale;
+        double inv1 = 1.0 / scale1;
         Vector3 t0 = Vector3.Cross(n0, q0);
         Vector3 t1 = Vector3.Cross(n1, q1);
         Vector3 middle = MiddlePoint(p0, n0, p1, n1);
         (int X, int Y) o0p = PositionFloorIndex4(o0, q0, n0, middle, inv, inv);
-        (int X, int Y) o1p = PositionFloorIndex4(o1, q1, n1, middle, inv, inv);
+        (int X, int Y) o1p = PositionFloorIndex4(o1, q1, n1, middle, inv1, inv1);
 
         double bestCost = double.PositiveInfinity;
         int bestI = -1, bestJ = -1;
@@ -207,7 +214,7 @@ internal static class FaithfulIntegerSolve
             Vector3 o0t = o0 + (q0 * (((i & 1) + o0p.X) * scale)) + (t0 * ((((i & 2) >> 1) + o0p.Y) * scale));
             for (int j = 0; j < 4; j++)
             {
-                Vector3 o1t = o1 + (q1 * (((j & 1) + o1p.X) * scale)) + (t1 * ((((j & 2) >> 1) + o1p.Y) * scale));
+                Vector3 o1t = o1 + (q1 * (((j & 1) + o1p.X) * scale1)) + (t1 * ((((j & 2) >> 1) + o1p.Y) * scale1));
                 double cost = (o0t - o1t).LengthSquared;
                 if (cost < bestCost)
                 {
@@ -235,7 +242,7 @@ internal static class FaithfulIntegerSolve
     /// </summary>
     public static EdgeInfo BuildEdgeDiff(
         Vector3[] v, Vector3[] n, Vector3[] q, Vector3[] o, int[][] faces, int[] e2e, double scale,
-        ISet<int> orientationSingular)
+        ISet<int> orientationSingular, double[]? vertexScale = null)
     {
         int nf = faces.Length;
 
@@ -284,8 +291,11 @@ internal static class FaithfulIntegerSolve
             for (int k = 0; k < 3; k++)
             {
                 int kn = k == 2 ? 0 : k + 1;
-                (Vec2i first, Vec2i second) = CompatPositionIndex(
-                    vv[k], nn[k], qq[k], oo[k], vv[kn], nn[kn], qq[kn], oo[kn], scale);
+                (Vec2i first, Vec2i second) = vertexScale is null
+                    ? CompatPositionIndex(vv[k], nn[k], qq[k], oo[k], vv[kn], nn[kn], qq[kn], oo[kn], scale)
+                    : CompatPositionIndex(
+                        vv[k], nn[k], qq[k], oo[k], vv[kn], nn[kn], qq[kn], oo[kn],
+                        scale * vertexScale[faces[f][k]], scale * vertexScale[faces[f][kn]]);
                 Vec2i diff = first - second;
                 posIndex[f][k * 2] = diff.X;
                 posIndex[f][(k * 2) + 1] = diff.Y;

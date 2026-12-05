@@ -80,6 +80,168 @@ public sealed class Bvh
         return best;
     }
 
+    /// <summary>Closest surface point plus the triangle it lies on (index into the build's triangle list).</summary>
+    public Vector3 ClosestPoint(Vector3 query, out double distanceSquared, out int triangle)
+    {
+        Vector3 best = _positions[_indices[0]];
+        double bestSq = double.PositiveInfinity;
+        int bestTri = 0;
+        SearchClosestTri(0, query, ref best, ref bestSq, ref bestTri);
+        distanceSquared = bestSq;
+        triangle = bestTri;
+        return best;
+    }
+
+    /// <summary>Distance along the ray <paramref name="origin"/> + t·<paramref name="direction"/> (unit) to the first
+    /// triangle hit with t &gt; 0, or +∞ when nothing is hit.</summary>
+    public double Raycast(Vector3 origin, Vector3 direction) => Raycast(origin, direction, out _);
+
+    /// <summary><see cref="Raycast(Vector3,Vector3)"/> that also returns the hit triangle (-1 when nothing is hit).</summary>
+    public double Raycast(Vector3 origin, Vector3 direction, out int triangle)
+    {
+        double best = double.PositiveInfinity;
+        triangle = -1;
+        var stack = new Stack<int>();
+        stack.Push(0);
+        while (stack.Count > 0)
+        {
+            Node node = _nodes[stack.Pop()];
+            if (node.Count == 0 && node.IsLeaf)
+            {
+                continue;
+            }
+
+            if (!RayHitsBox(node.Bounds, origin, direction, best))
+            {
+                continue;
+            }
+
+            if (!node.IsLeaf)
+            {
+                stack.Push(node.Left);
+                stack.Push(node.Right);
+                continue;
+            }
+
+            for (int i = 0; i < node.Count; i++)
+            {
+                int t = _triangleOrder[node.Start + i];
+                double d = RayTriangle(origin, direction, _positions[_indices[t * 3]], _positions[_indices[(t * 3) + 1]], _positions[_indices[(t * 3) + 2]]);
+                if (d < best)
+                {
+                    best = d;
+                    triangle = t;
+                }
+            }
+        }
+
+        return best;
+    }
+
+    private static bool RayHitsBox(Aabb b, Vector3 o, Vector3 d, double tMax)
+    {
+        const double pad = 1e-12; // boxes are tight around their triangles; keep grazing rays
+        double t0 = 0.0, t1 = tMax;
+        for (int a = 0; a < 3; a++)
+        {
+            double oa = Axis(o, a), da = Axis(d, a), lo = Axis(b.Min, a) - pad, hi = Axis(b.Max, a) + pad;
+            if (System.Math.Abs(da) < 1e-300)
+            {
+                if (oa < lo || oa > hi)
+                {
+                    return false; // parallel to this slab and outside it
+                }
+
+                continue;
+            }
+
+            double tn = (lo - oa) / da, tf = (hi - oa) / da;
+            if (tn > tf)
+            {
+                (tn, tf) = (tf, tn);
+            }
+
+            t0 = System.Math.Max(t0, tn);
+            t1 = System.Math.Min(t1, tf);
+            if (t0 > t1)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static double RayTriangle(Vector3 o, Vector3 d, Vector3 a, Vector3 b, Vector3 c)
+    {
+        Vector3 e1 = b - a, e2 = c - a;
+        Vector3 p = Vector3.Cross(d, e2);
+        double det = Vector3.Dot(e1, p);
+        if (System.Math.Abs(det) < 1e-300)
+        {
+            return double.PositiveInfinity;
+        }
+
+        double invDet = 1.0 / det;
+        Vector3 s = o - a;
+        const double tol = 1e-9; // rays through a shared edge or vertex must not slip between the two triangles
+        double u = Vector3.Dot(s, p) * invDet;
+        if (u < -tol || u > 1.0 + tol)
+        {
+            return double.PositiveInfinity;
+        }
+
+        Vector3 q = Vector3.Cross(s, e1);
+        double v = Vector3.Dot(d, q) * invDet;
+        if (v < -tol || u + v > 1.0 + tol)
+        {
+            return double.PositiveInfinity;
+        }
+
+        double t = Vector3.Dot(e2, q) * invDet;
+        return t > 0.0 ? t : double.PositiveInfinity;
+    }
+
+    private void SearchClosestTri(int nodeIndex, Vector3 q, ref Vector3 best, ref double bestSq, ref int bestTri)
+    {
+        Node node = _nodes[nodeIndex];
+        if (node.Bounds.DistanceSquared(q) >= bestSq)
+        {
+            return;
+        }
+
+        if (node.IsLeaf)
+        {
+            for (int i = 0; i < node.Count; i++)
+            {
+                int t = _triangleOrder[node.Start + i];
+                Vector3 p = ClosestPointOnTriangle(q, _positions[_indices[t * 3]], _positions[_indices[(t * 3) + 1]], _positions[_indices[(t * 3) + 2]]);
+                double dSq = Vector3.DistanceSquared(q, p);
+                if (dSq < bestSq)
+                {
+                    bestSq = dSq;
+                    best = p;
+                    bestTri = t;
+                }
+            }
+
+            return;
+        }
+
+        double dl = _nodes[node.Left].Bounds.DistanceSquared(q);
+        double dr = _nodes[node.Right].Bounds.DistanceSquared(q);
+        if (dl <= dr)
+        {
+            SearchClosestTri(node.Left, q, ref best, ref bestSq, ref bestTri);
+            SearchClosestTri(node.Right, q, ref best, ref bestSq, ref bestTri);
+        }
+        else
+        {
+            SearchClosestTri(node.Right, q, ref best, ref bestSq, ref bestTri);
+            SearchClosestTri(node.Left, q, ref best, ref bestSq, ref bestTri);
+        }
+    }
+
     private void SearchClosest(int nodeIndex, Vector3 q, ref Vector3 best, ref double bestSq)
     {
         Node node = _nodes[nodeIndex];

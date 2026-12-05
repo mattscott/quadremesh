@@ -158,7 +158,7 @@ public static class QuadExtractor
             adjacency[o] = new List<int>();
         }
 
-        var seen = new HashSet<long>();
+        var seen = new HashSet<long>(PackedEdgeComparer.Instance);
         HalfEdgeMesh mesh = input.Mesh;
         for (int e = 0; e < mesh.EdgeCount; e++)
         {
@@ -195,7 +195,7 @@ public static class QuadExtractor
 
         // Sort each vertex's neighbours counter-clockwise in its tangent plane (the rotation system).
         var sorted = new int[n][];
-        var indexOf = new Dictionary<long, int>();
+        var indexOf = new Dictionary<long, int>(PackedEdgeComparer.Instance);
         for (int v = 0; v < n; v++)
         {
             Vector3 e1 = orient[v];
@@ -221,7 +221,7 @@ public static class QuadExtractor
 
         // Trace each directed half-edge once. next(u->v) leaves v toward the neighbour just clockwise
         // of u in v's CCW order, which walks the face on the left as a counter-clockwise cycle.
-        var visited = new HashSet<long>();
+        var visited = new HashSet<long>(PackedEdgeComparer.Instance);
         var faces = new List<int[]>();
         for (int u = 0; u < n; u++)
         {
@@ -274,7 +274,7 @@ public static class QuadExtractor
     private static List<int[]> MergeTrianglePairs(List<int[]> faces)
     {
         // Map each undirected edge to the (≤2) faces using it.
-        var edgeFaces = new Dictionary<long, (int F0, int F1, int Count)>();
+        var edgeFaces = new Dictionary<long, (int F0, int F1, int Count)>(PackedEdgeComparer.Instance);
         for (int f = 0; f < faces.Count; f++)
         {
             int[] face = faces[f];

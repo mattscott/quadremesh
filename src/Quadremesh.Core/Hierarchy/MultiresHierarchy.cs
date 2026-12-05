@@ -154,7 +154,7 @@ public sealed class MultiresHierarchy
         }
 
         // Accumulate parent adjacency (sum weights of merged edges, drop self-loops).
-        var parentEdges = new Dictionary<long, double>();
+        var parentEdges = new Dictionary<long, double>(PackedEdgeComparer.Instance);
         for (int v = 0; v < n; v++)
         {
             int pv = parentOf[v];

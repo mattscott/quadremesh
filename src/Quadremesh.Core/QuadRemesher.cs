@@ -1,5 +1,6 @@
 using Quadremesh.Core.Acceleration;
 using Quadremesh.Core.Extraction;
+using Quadremesh.Core.Faithful;
 using Quadremesh.Core.Fields;
 using Quadremesh.Core.Hierarchy;
 using Quadremesh.Core.Math;
@@ -21,6 +22,43 @@ public enum ExtractionMode
 /// <summary>Options controlling a quad-remesh run. Grows over later phases (features, guides, symmetry).</summary>
 public sealed class QuadRemesherOptions
 {
+    /// <summary>
+    /// The best validated settings (also the CLI's default): pure quads from the faithful QuadriFlow pipeline, with
+    /// creases kept on quad edges (chains of 10+ quad lengths, so scan noise is ignored), open boundaries
+    /// preserved, and detail-driven sizing (strength 0.75, up to 6x size range).
+    /// </summary>
+    public static QuadRemesherOptions Recommended(int targetQuadCount = 5000) => new()
+    {
+        TargetQuadCount = targetQuadCount,
+        Extraction = ExtractionMode.PureQuad,
+        UseFaithfulPipeline = true,
+        FaithfulPreserveSharp = true,
+        FaithfulSharpMinChainQuads = 10,
+        FaithfulPreserveBoundary = true,
+        DetailSizing = 0.75,
+        DetailMaxRatio = 6.0,
+    };
+
+    /// <summary>
+    /// Opt-in preset for characters and other organic models with cloth: <see cref="Recommended"/> plus a flat max-flow
+    /// integer solve, thin-sheet inflation, sheet cutting (flaps and capes remeshed front and back, then zipped), and
+    /// curvature alignment 0.7, with open-boundary constraints off (they fight the cut rims). On characters it keeps
+    /// cloth and tracks the surface more closely; on general scans and CAD parts it adds irregular vertices, so it is
+    /// not the default.
+    /// </summary>
+    public static QuadRemesherOptions Character(int targetQuadCount = 5000)
+    {
+        QuadRemesherOptions o = Recommended(targetQuadCount);
+        o.FastIntegerSolve = true;
+        o.HierarchicalFlow = false;
+        o.MinCostAtTop = false;
+        o.ResolveThinSheets = true;
+        o.CutThinSheets = true;
+        o.CurvatureAlignment = 0.7;
+        o.FaithfulPreserveBoundary = false;
+        return o;
+    }
+
     /// <summary>
     /// Extraction back-end. Defaults to <see cref="ExtractionMode.QuadDominant"/>;
     /// <see cref="ExtractionMode.PureQuad"/> runs the QuadriFlow integer-grid-map (solve → subdivide →
@@ -49,6 +87,86 @@ public sealed class QuadRemesherOptions
     public bool PreserveSharpFeatures { get; set; } = true;
 
     /// <summary>
+    /// Tangential relaxation passes run on the PureQuad output after extraction (see
+    /// <see cref="Extraction.QuadMeshRelaxer"/>): smooths quad shape while keeping every vertex on the input
+    /// surface, with boundaries and creases pinned. 0 disables it.
+    /// </summary>
+    public int RelaxIterations { get; set; } = 10;
+
+    /// <summary>
+    /// When true and <see cref="Extraction"/> is <see cref="ExtractionMode.PureQuad"/>, runs the faithful
+    /// QuadriFlow pipeline (<see cref="Faithful.FaithfulPipeline"/>: validated prepass, field, NetworkSimplex
+    /// flow and extraction) instead of the shipped field stack, then calibrates the budget toward the target
+    /// quad count and relaxes the result. The Stage-0 <see cref="Kernel"/> does not apply: the faithful
+    /// pipeline has its own prepass.
+    /// </summary>
+    public bool UseFaithfulPipeline { get; set; }
+
+    /// <summary>
+    /// With <see cref="UseFaithfulPipeline"/>: QuadriFlow's <c>-sharp</c> mode (creases above 60 degrees are locked
+    /// onto quad edges and kept sharp by the post-solve position passes). Off by default.
+    /// </summary>
+    public bool FaithfulPreserveSharp { get; set; }
+
+    /// <summary>
+    /// With <see cref="FaithfulPreserveSharp"/>: crease chains shorter than this many target quad edges are ignored
+    /// (scan noise rather than hard edges). 0 reproduces QuadriFlow's unfiltered -sharp.
+    /// </summary>
+    public double FaithfulSharpMinChainQuads { get; set; }
+
+    /// <summary>
+    /// With <see cref="UseFaithfulPipeline"/>: QuadriFlow's <c>-boundary</c> mode (fields constrained along open
+    /// boundaries, boundary edges locked as creases). Off by default.
+    /// </summary>
+    public bool FaithfulPreserveBoundary { get; set; }
+
+    /// <summary>
+    /// With <see cref="UseFaithfulPipeline"/>: detail-driven quad sizing, 0 (uniform) to 1 (fully
+    /// curvature-adaptive) — smaller quads on detail, larger on flat areas (see <see cref="Faithful.FaithfulDetailSizing"/>).
+    /// </summary>
+    public double DetailSizing { get; set; }
+
+    /// <summary>With <see cref="DetailSizing"/>: largest allowed ratio between the biggest and smallest quad edge.</summary>
+    public double DetailMaxRatio { get; set; } = 4.0;
+
+    /// <summary>
+    /// With <see cref="UseFaithfulPipeline"/>: keep sheets thinner than a quad (cloth flaps, capes) by remeshing an
+    /// inflated copy and mapping the result back onto the true surface (see <see cref="Faithful.FaithfulThinSheets"/>).
+    /// </summary>
+    public bool ResolveThinSheets { get; set; }
+
+    /// <summary>
+    /// With <see cref="UseFaithfulPipeline"/>: cut sheets thinner than a quad along their rims so their front and back
+    /// are remeshed as separate surfaces, then zip the rims back (see <see cref="Faithful.FaithfulSheetCut"/>).
+    /// </summary>
+    public bool CutThinSheets { get; set; }
+
+    /// <summary>With <see cref="CutThinSheets"/>: smallest sheet, in quad areas, that is cut (default 60). Smaller sheets
+    /// (hair strands, ornaments) are left to <see cref="ResolveThinSheets"/>.</summary>
+    public double SheetCutMinQuads { get; set; } = Faithful.FaithfulSheetCut.DefaultMinSheetQuads;
+
+    /// <summary>
+    /// With <see cref="UseFaithfulPipeline"/>: strength of the soft alignment of quad edges to principal curvature
+    /// directions (eye rims, nose ridge, limb rings), 0 = off. 0.7 is the value used for characters.
+    /// </summary>
+    public double CurvatureAlignment { get; set; }
+
+    /// <summary>
+    /// With <see cref="UseFaithfulPipeline"/>: solve the integer layout with a plain max flow (QuadriFlow's default)
+    /// instead of the min-cost flow. Much faster on dense meshes; the min-cost flow changes slightly fewer offsets.
+    /// </summary>
+    public bool FastIntegerSolve { get; set; }
+
+    /// <summary>With <see cref="FastIntegerSolve"/>: multi-level (coarse graph first) instead of one flat max-flow graph.</summary>
+    public bool HierarchicalFlow { get; set; } = true;
+
+    /// <summary>With <see cref="HierarchicalFlow"/>: exact min-cost flow on the coarsest graph.</summary>
+    public bool MinCostAtTop { get; set; } = true;
+
+    /// <summary>With <see cref="UseFaithfulPipeline"/>: regional repair passes (refine the lattice where the first pass missed surface).</summary>
+    public int RepairPasses { get; set; }
+
+    /// <summary>
     /// Faithful-port toggle (plan 07, Phase 0 scaffold). When true, the PureQuad extractor takes its
     /// coarse triangle connectivity from the faithful edge-graph collapse
     /// (QuadriFlow's <c>DownsampleEdgeGraph(...).back()</c>) instead of the ad-hoc vertex union. Default
@@ -73,6 +191,11 @@ public static class QuadRemesher
 
         double ell = ResolveEdgeLength(input, options);
 
+        if (options.Extraction == ExtractionMode.PureQuad && options.UseFaithfulPipeline)
+        {
+            return RemeshFaithful(input, options, ell);
+        }
+
         // PureQuad runs the fields on a mesh finer than the quad lattice ℓ, so each lattice cell holds
         // several vertices that collapse into one output vertex (QuadriFlow works this way).
         double fieldEll = options.Extraction == ExtractionMode.PureQuad ? ell * 0.5 : ell;
@@ -82,7 +205,11 @@ public static class QuadRemesher
         // reference handles but our extractor does not yet). With the standard remesh the locks still
         // pull quad edges toward the creases while keeping the output watertight.
         TriangleMesh iso = IsotropicRemesher.Run(
-            input, new IsotropicRemeshOptions { TargetEdgeLength = fieldEll, Iterations = options.RemeshIterations });
+            input, new IsotropicRemeshOptions
+            {
+                TargetEdgeLength = fieldEll,
+                Iterations = options.RemeshIterations,
+            });
 
         HalfEdgeMesh mesh = HalfEdgeMesh.FromTriangleMesh(iso);
         MultiresHierarchy hierarchy = MultiresHierarchy.Build(mesh);
@@ -130,8 +257,8 @@ public static class QuadRemesher
                 raw = QuadHoleFiller.Fill(raw);
             }
 
-            QuadMesh quads = QuadMeshCleanup.FixValence(raw);
-            return ProjectToSurface(quads, surface);
+            QuadMesh quads = ProjectToSurface(QuadMeshCleanup.FixValence(raw), surface);
+            return options.RelaxIterations > 0 ? QuadMeshRelaxer.Relax(quads, surface, options.RelaxIterations) : quads;
         }
 
         return QuadExtractor.Extract(new ExtractionInput
@@ -178,7 +305,11 @@ public static class QuadRemesher
         double fieldEll = ell * 0.5;
 
         TriangleMesh iso = IsotropicRemesher.Run(
-            input, new IsotropicRemeshOptions { TargetEdgeLength = fieldEll, Iterations = options.RemeshIterations });
+            input, new IsotropicRemeshOptions
+            {
+                TargetEdgeLength = fieldEll,
+                Iterations = options.RemeshIterations,
+            });
 
         HalfEdgeMesh mesh = HalfEdgeMesh.FromTriangleMesh(iso);
         MultiresHierarchy hierarchy = MultiresHierarchy.Build(mesh);
@@ -207,6 +338,78 @@ public static class QuadRemesher
     }
 
     /// <summary>True when the mesh has no boundary (every half-edge has a twin) — i.e. a closed surface.</summary>
+    /// <summary>
+    /// Faithful pipeline with budget calibration. QuadriFlow's budget (<c>-f</c>) is a field face count, and
+    /// the extraction undershoots it by a mesh-dependent factor (0.69-0.99 on the external corpus). Run once at
+    /// the target; if the result is more than 5% short, run once more with the budget scaled by
+    /// target / output, and keep that result only if it does not add boundary edges (the budget-to-topology
+    /// relation is non-monotonic, so a finer budget can open a hole a coarser one did not).
+    /// </summary>
+    private static QuadMesh RemeshFaithful(TriangleMesh input, QuadRemesherOptions options, double ell)
+    {
+        double area = 0.0;
+        for (int t = 0; t < input.TriangleCount; t++)
+        {
+            (int a, int b, int c) = input.Triangle(t);
+            area += MathUtils.TriangleArea(input.Positions[a], input.Positions[b], input.Positions[c]);
+        }
+
+        int target = options.TargetQuadCount is { } q and > 0 ? q : System.Math.Max(4, (int)System.Math.Round(area / (ell * ell)));
+        var settings = new FaithfulRemeshSettings
+        {
+            PreserveSharp = options.FaithfulPreserveSharp,
+            SharpMinChainQuads = options.FaithfulSharpMinChainQuads,
+            PreserveBoundary = options.FaithfulPreserveBoundary,
+            DetailSizing = options.DetailSizing,
+            DetailMaxRatio = options.DetailMaxRatio,
+            ResolveThinSheets = options.ResolveThinSheets,
+            CutThinSheets = options.CutThinSheets,
+            SheetCutMinQuads = options.SheetCutMinQuads,
+            CurvatureAlignment = options.CurvatureAlignment,
+            FastIntegerSolve = options.FastIntegerSolve,
+            HierarchicalFlow = options.HierarchicalFlow,
+            MinCostAtTop = options.MinCostAtTop,
+            RepairPasses = options.RepairPasses,
+        };
+        QuadMesh best = FaithfulPipeline.Remesh(input, target, faithfulFlow: true, settings);
+        if (best.FaceCount > 0 && best.FaceCount < 0.95 * target)
+        {
+            int budget = (int)System.Math.Min(2.0 * target, System.Math.Round((double)target * target / best.FaceCount));
+            QuadMesh? retry = null;
+            try
+            {
+                retry = FaithfulPipeline.Remesh(input, budget, faithfulFlow: true, settings);
+            }
+            catch (LatticeBlowupException)
+            {
+                // keep the first pass
+            }
+
+            if (retry is not null && BoundaryEdgeCount(retry) <= BoundaryEdgeCount(best)
+                && System.Math.Abs(retry.FaceCount - target) < System.Math.Abs(best.FaceCount - target))
+            {
+                best = retry;
+            }
+        }
+
+        return options.RelaxIterations > 0 ? QuadMeshRelaxer.Relax(best, Bvh.Build(input), options.RelaxIterations) : best;
+    }
+
+    private static int BoundaryEdgeCount(QuadMesh mesh)
+    {
+        HalfEdgeMesh he = HalfEdgeMesh.FromQuadMesh(mesh);
+        int count = 0;
+        for (int e = 0; e < he.EdgeCount; e++)
+        {
+            if (he.Twin(he.EdgeHalfEdge(e)) < 0)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
     private static bool IsClosed(HalfEdgeMesh mesh)
     {
         for (int h = 0; h < mesh.HalfEdgeCount; h++)

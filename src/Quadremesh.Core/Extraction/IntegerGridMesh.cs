@@ -30,6 +30,7 @@ internal sealed class IntegerGridMesh
     private readonly List<Vec2i> _edgeDiff = new();        // per edge
     private readonly List<(int X, int Y)> _edgeValues = new(); // per edge, sorted endpoints
     private readonly List<int> _allow = new();             // per edge component (e*2+dim): 0 = sharp lock
+    private readonly List<bool> _sharp = new();            // per dedge (face*3+slot): crease flag (QuadriFlow sharp_edges)
 
     private readonly List<int> _e2e = new();     // dedge twin (face*3+slot)
     private readonly List<int> _v2e = new();
@@ -68,6 +69,9 @@ internal sealed class IntegerGridMesh
             m._f.Add(new[] { solver.FaceCorner(f, 0), solver.FaceCorner(f, 1), solver.FaceCorner(f, 2) });
             m._fei.Add(new[] { solver.FaceEdgeId(f, 0), solver.FaceEdgeId(f, 1), solver.FaceEdgeId(f, 2) });
             m._feo.Add(new[] { solver.FaceEdgeOrient(f, 0), solver.FaceEdgeOrient(f, 1), solver.FaceEdgeOrient(f, 2) });
+            m._sharp.Add(false);
+            m._sharp.Add(false);
+            m._sharp.Add(false);
         }
 
         int[] allow = solver.AllowChanges;
@@ -131,6 +135,7 @@ internal sealed class IntegerGridMesh
         int v2 = r.ReadInt32(); for (int i = 0; i < v2; i++) { m._v2e.Add(r.ReadInt32()); }
         int bd = r.ReadInt32(); for (int i = 0; i < bd; i++) { m._boundary.Add(r.ReadBoolean()); }
         int nm = r.ReadInt32(); for (int i = 0; i < nm; i++) { m._nonManifold.Add(r.ReadBoolean()); }
+        m._sharp.AddRange(new bool[m._f.Count * 3]); // crease flags are not serialised; a loaded grid has none
         return m;
     }
 
@@ -143,6 +148,71 @@ internal sealed class IntegerGridMesh
     public int EdgeCount => _edgeDiff.Count;
 
     public Vector3 Position(int v) => _v[v];
+
+    /// <summary>Per-vertex normal.</summary>
+    internal Vector3 Normal(int v) => _n[v];
+
+    /// <summary>Per-vertex orientation-field representative (q).</summary>
+    internal Vector3 Orientation(int v) => _q[v];
+
+    /// <summary>Per-vertex position-field anchor (o).</summary>
+    internal Vector3 Anchor(int v) => _o[v];
+
+    /// <summary>Overwrites a vertex position (QuadriFlow's optimize_positions_fixed moves crease vertices onto their anchors).</summary>
+    internal void SetPosition(int v, Vector3 p) => _v[v] = p;
+
+    /// <summary>Overwrites a vertex's position-field anchor (post-solve position optimisation).</summary>
+    internal void SetAnchor(int v, Vector3 o) => _o[v] = o;
+
+    /// <summary>Per-vertex lattice scale.</summary>
+    internal double VertexScale(int v) => _scale[v];
+
+    /// <summary>Whether dedge <paramref name="d"/> (face*3+slot) is a crease.</summary>
+    internal bool IsSharpDedge(int d) => d < _sharp.Count && _sharp[d];
+
+    /// <summary>Number of crease dedges.</summary>
+    internal int SharpDedgeCount => _sharp.Count(x => x);
+
+    /// <summary>Sets the crease flags (per dedge of the field faces, in face order).</summary>
+    internal void SetSharpDedges(bool[] flags)
+    {
+        for (int i = 0; i < _sharp.Count && i < flags.Length; i++)
+        {
+            _sharp[i] = flags[i];
+        }
+    }
+
+    /// <summary>
+    /// Rebuilds the integer locks from the crease flags, as QuadriFlow does after the first subdivide:
+    /// every crease dedge's zero lattice component is frozen.
+    /// </summary>
+    internal void ResetAllowFromSharp()
+    {
+        for (int i = 0; i < _allow.Count; i++)
+        {
+            _allow[i] = 1;
+        }
+
+        for (int d = 0; d < _sharp.Count; d++)
+        {
+            if (!_sharp[d])
+            {
+                continue;
+            }
+
+            int e = _fei[d / 3][d % 3];
+            Vec2i diff = _edgeDiff[e];
+            if (diff.X == 0)
+            {
+                _allow[(e * 2) + 0] = 0;
+            }
+
+            if (diff.Y == 0)
+            {
+                _allow[(e * 2) + 1] = 0;
+            }
+        }
+    }
 
     public int FaceCorner(int f, int j) => _f[f][j];
 
@@ -625,6 +695,10 @@ internal sealed class IntegerGridMesh
             int eid = _fei[f0][e0 % 3];
             int eid01 = _fei[f0][(e0 + 1) % 3];
             int eid02 = _fei[f0][(e0 + 2) % 3];
+            bool sharpEid = _sharp[e0];
+            bool sharpEid01 = _sharp[(f0 * 3) + ((e0 + 1) % 3)];
+            bool sharpEid02 = _sharp[(f0 * 3) + ((e0 + 2) % 3)];
+            bool sharpEid0 = sharpEid, sharpEid1 = sharpEid, sharpEid0p = false, sharpEid1p = false;
 
             // Edge eid (v0..v1) becomes eid0 (v0..vn); add eid1 (vn..v1) and eid0p (vn..v0p).
             int eid0 = eid;
@@ -656,6 +730,7 @@ internal sealed class IntegerGridMesh
             FaceOrient orients1 = faceSpaces[f0].Clone();
             _f[f0] = new[] { vn, v0p, v0 };
             _fei[f0] = new[] { eid0p, eid02, eid0 };
+            SetSharp3(f0, sharpEid0p, sharpEid02, sharpEid0);
             diffs[f0 * 3] = d01 + d1p - d0n;
             diffs[(f0 * 3) + 1] = dp0;
             diffs[(f0 * 3) + 2] = d0n;
@@ -666,6 +741,8 @@ internal sealed class IntegerGridMesh
                 FaceOrient orients2 = faceSpaces[f1].Clone();
                 int eid11 = _fei[f1][(e1 + 1) % 3];
                 int eid12 = _fei[f1][(e1 + 2) % 3];
+                bool sharpEid11 = _sharp[(f1 * 3) + ((e1 + 1) % 3)];
+                bool sharpEid12 = _sharp[(f1 * 3) + ((e1 + 2) % 3)];
 
                 Vec2i ds10 = diffs[e1];
                 Vec2i ds0p = diffs[(e1 / 3 * 3) + ((e1 + 1) % 3)];
@@ -687,6 +764,7 @@ internal sealed class IntegerGridMesh
                 _f[f1] = new[] { vn, v0, v1p };
                 int eid1p = NewEdge(Sorted(vn, v1p));
                 _fei[f1] = new[] { eid0, eid11, eid1p };
+                SetSharp3(f1, sharpEid0, sharpEid11, sharpEid1p);
                 diffs[f1 * 3] = dsn0;
                 diffs[(f1 * 3) + 1] = ds0p;
                 diffs[(f1 * 3) + 2] = dsp1 + (ds10 - dsn0);
@@ -694,6 +772,7 @@ internal sealed class IntegerGridMesh
 
                 faceSpaces[f2] = orients2.Clone();
                 _fei[f2] = new[] { eid1p, eid12, eid1 };
+                SetSharp3(f2, sharpEid1p, sharpEid12, sharpEid1);
                 _f[f2] = new[] { vn, v1p, v1 };
                 diffs[f2 * 3] = -dsp1 - (ds10 - dsn0);
                 diffs[(f2 * 3) + 1] = dsp1;
@@ -703,6 +782,7 @@ internal sealed class IntegerGridMesh
 
             faceSpaces[f3] = orients1.Clone();
             _fei[f3] = new[] { eid1, eid01, eid0p };
+            SetSharp3(f3, sharpEid1, sharpEid01, sharpEid0p);
             _f[f3] = new[] { vn, v1, v0p };
             diffs[f3 * 3] = d01 - d0n;
             diffs[(f3 * 3) + 1] = d1p;
@@ -771,8 +851,18 @@ internal sealed class IntegerGridMesh
         return _edgeDiff.Count - 1;
     }
 
+    private void SetSharp3(int f, bool a, bool b, bool c)
+    {
+        _sharp[f * 3] = a;
+        _sharp[(f * 3) + 1] = b;
+        _sharp[(f * 3) + 2] = c;
+    }
+
     private int NewFace()
     {
+        _sharp.Add(false);
+        _sharp.Add(false);
+        _sharp.Add(false);
         _f.Add(new[] { 0, 0, 0 });
         _fei.Add(new[] { 0, 0, 0 });
         _feo.Add(new[] { 0, 0, 0 });

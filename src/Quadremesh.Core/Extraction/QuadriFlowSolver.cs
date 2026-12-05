@@ -211,7 +211,81 @@ public sealed class QuadriFlowSolver
     /// solve / flip / extraction keep the quad edge on the crease. Call after construction, before
     /// <see cref="Solve"/>. <paramref name="sharpEdge"/> is indexed by undirected edge id.
     /// </summary>
-    public void ApplySharpConstraints(bool[] sharpEdge)
+    public void ApplySharpConstraints(bool[] sharpEdge) => ApplySharpConstraints(sharpEdge, referenceAxisRule: false);
+
+    /// <summary>
+    /// Applies crease locks indexed by face dedge (face*3+slot), exactly as QuadriFlow's ComputeIndexMap does with its
+    /// <c>sharp_edges</c>: each crease dedge's edge is axis-aligned when both lattice components are non-zero
+    /// (<c>abs(q·d) &gt; qy·d</c>, from the edge's first endpoint), and on crease dedges whose endpoints are both crease
+    /// vertices every zero component is frozen. Uses this solver's own edge numbering (face_edgeIds / edge_values),
+    /// so it is correct for the faithful constructor, whose edge ids need not match the half-edge mesh's.
+    /// </summary>
+    internal void ApplySharpDedges(bool[] sharpDedges)
+    {
+        ArgumentNullException.ThrowIfNull(sharpDedges);
+        int nd = System.Math.Min(sharpDedges.Length, FaceCount * 3);
+        for (int i = 0; i < nd; i++)
+        {
+            if (!sharpDedges[i])
+            {
+                continue;
+            }
+
+            int e = _faceEdgeIds[i / 3, i % 3];
+            Vec2i d = _edgeDiff[e];
+            if (d.X * d.Y != 0)
+            {
+                (int x, int y) = EdgeValue(e);
+                Vector3 delta = _anchor[y] - _anchor[x];
+                Vector3 q = _orientation[x];
+                Vector3 qy = Vector3.Cross(_normal[x], q);
+                _edgeDiff[e] = System.Math.Abs(Vector3.Dot(q, delta)) > Vector3.Dot(qy, delta)
+                    ? new Vec2i(d.X, 0)
+                    : new Vec2i(0, d.Y);
+            }
+        }
+
+        var sharpVert = new bool[_anchor.Length];
+        for (int i = 0; i < nd; i++)
+        {
+            if (sharpDedges[i])
+            {
+                sharpVert[_faceCorners[i / 3, i % 3]] = true;
+                sharpVert[_faceCorners[i / 3, (i + 1) % 3]] = true;
+            }
+        }
+
+        for (int i = 0; i < nd; i++)
+        {
+            if (!sharpDedges[i])
+            {
+                continue;
+            }
+
+            int e = _faceEdgeIds[i / 3, i % 3];
+            (int x, int y) = EdgeValue(e);
+            if (!sharpVert[x] || !sharpVert[y])
+            {
+                continue;
+            }
+
+            if (_edgeDiff[e].X == 0)
+            {
+                _allowChanges[(e * 2) + 0] = 0;
+            }
+
+            if (_edgeDiff[e].Y == 0)
+            {
+                _allowChanges[(e * 2) + 1] = 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ApplySharpConstraints(bool[])"/>; with <paramref name="referenceAxisRule"/> the axis choice matches
+    /// QuadriFlow's ComputeIndexMap exactly (<c>abs(q·d) &gt; qy·d</c>, no absolute value on the second term).
+    /// </summary>
+    internal void ApplySharpConstraints(bool[] sharpEdge, bool referenceAxisRule)
     {
         ArgumentNullException.ThrowIfNull(sharpEdge);
 
@@ -241,7 +315,8 @@ public sealed class QuadriFlowSolver
                 Vector3 delta = _anchor[hi] - _anchor[lo];
                 Vector3 q = _orientation[lo];
                 Vector3 qy = Vector3.Cross(_normal[lo], q);
-                _edgeDiff[e] = System.Math.Abs(Vector3.Dot(q, delta)) > System.Math.Abs(Vector3.Dot(qy, delta))
+                double other = referenceAxisRule ? Vector3.Dot(qy, delta) : System.Math.Abs(Vector3.Dot(qy, delta));
+                _edgeDiff[e] = System.Math.Abs(Vector3.Dot(q, delta)) > other
                     ? new Vec2i(d.X, 0)  // edge along q → keep q, drop qy
                     : new Vec2i(0, d.Y); // edge along qy → keep qy, drop q
             }
@@ -690,7 +765,10 @@ public sealed class QuadriFlowSolver
                 }
             }
 
-            long routed = ns.Compute();
+            // Warm-start pivots only on the first round: later rounds (reached only when locked crease edges keep
+            // the flow from completing) route a tiny residual, where LEMON's heuristic costs ~35 s per round on
+            // fandisk -sharp for nothing. Round 0 — the only round in a plain solve — is untouched (bit-exact).
+            long routed = ns.Compute(initialPivots: iter == 0);
             var componentDelta = new int[EdgeCount * 2];
             ns.ApplyTo(componentDelta);
             for (int comp = 0; comp < componentDelta.Length; comp++)
@@ -709,6 +787,118 @@ public sealed class QuadriFlowSolver
             edgeCapacity++;
         }
     }
+
+    /// <summary>
+    /// QuadriFlow's default integer solve (no <c>-mcf</c>): the same balanced constraint graph and capacity-growth
+    /// loop as <see cref="SolveFaithful"/>, routed with a plain max flow (<see cref="MaxFlow"/>) instead of the
+    /// min-cost network simplex. Any maximum flow closes every face constraint; min-cost only minimises how many
+    /// offsets change, and its cost explodes on dense inputs (a 4M-triangle character: hours vs seconds).
+    /// </summary>
+    public void SolveMaxFlow(int maxIterations = 10)
+    {
+        Balance(faithfulShuffle: true);
+        (int[,] edgeToConstraints, _) = BuildConstraintGraph();
+        int constraintCount = FaceCount * 2;
+        int edgeCapacity = 2;
+        for (int iter = 0; iter < maxIterations; iter++)
+        {
+            int[] initial = RecomputeInitial(edgeToConstraints, constraintCount);
+            int sink = constraintCount + 1;
+            var mf = new MaxFlow(constraintCount + 2); // node 0 = source, 1..C = constraints (eq+1), C+1 = sink
+            for (int i = 0; i < edgeToConstraints.GetLength(0); i++)
+            {
+                int eq0 = edgeToConstraints[i, 0];
+                int eq1 = edgeToConstraints[i, 2];
+                if (_allowChanges[i] == 0 || eq0 == -1 || eq1 == -1 ||
+                    edgeToConstraints[i, 1] != -edgeToConstraints[i, 3])
+                {
+                    continue;
+                }
+
+                int v1 = eq0;
+                int v2 = eq1;
+                if (edgeToConstraints[i, 1] < 0)
+                {
+                    (v1, v2) = (v2, v1);
+                }
+
+                int cur = _edgeDiff[i / 2][i % 2];
+                int capF, capR;
+                if (_allowChanges[i] == 1)
+                {
+                    capF = System.Math.Max(0, cur + edgeCapacity);
+                    capR = System.Math.Max(0, -cur + edgeCapacity);
+                }
+                else if (cur > 0)
+                {
+                    capF = System.Math.Max(0, cur - 1);
+                    capR = System.Math.Max(0, -cur + edgeCapacity);
+                }
+                else
+                {
+                    capF = System.Math.Max(0, cur + edgeCapacity);
+                    capR = System.Math.Max(0, -cur - 1);
+                }
+
+                mf.AddEdge(v1 + 1, v2 + 1, capF, capR, i);
+            }
+
+            long supply = 0;
+            for (int c = 0; c < constraintCount; c++)
+            {
+                if (initial[c] > 0)
+                {
+                    mf.AddEdge(0, c + 1, initial[c], 0, -1);
+                    supply += initial[c];
+                }
+                else if (initial[c] < 0)
+                {
+                    mf.AddEdge(c + 1, sink, -initial[c], 0, -1);
+                }
+            }
+
+            long routed = mf.Compute(0, sink);
+            var componentDelta = new int[EdgeCount * 2];
+            mf.ApplyTo(componentDelta);
+            for (int comp = 0; comp < componentDelta.Length; comp++)
+            {
+                if (componentDelta[comp] != 0)
+                {
+                    _edgeDiff[comp / 2] = AdjustComponent(_edgeDiff[comp / 2], comp % 2, componentDelta[comp]);
+                }
+            }
+
+            if (routed == supply)
+            {
+                break;
+            }
+
+            edgeCapacity++;
+        }
+    }
+
+    /// <summary>
+    /// Multi-level max-flow integer solve: Balance, then <see cref="EdgeGraphHierarchy.RunFlow"/> (route on the
+    /// coarse zero-edge-collapsed graph first, refine level by level). Same result class as <see cref="SolveMaxFlow"/>,
+    /// far smaller graphs on dense meshes.
+    /// </summary>
+    public void SolveMaxFlowHierarchical(int maxIterations = 10, bool minCostAtTop = false)
+    {
+        Balance(faithfulShuffle: true);
+        int nf = FaceCount;
+        var fq = new int[nf][];
+        var f2e = new int[nf][];
+        for (int f = 0; f < nf; f++)
+        {
+            fq[f] = new[] { _faceEdgeOrients[f, 0], _faceEdgeOrients[f, 1], _faceEdgeOrients[f, 2] };
+            f2e[f] = new[] { _faceEdgeIds[f, 0], _faceEdgeIds[f, 1], _faceEdgeIds[f, 2] };
+        }
+
+        LastUnroutedFlow = EdgeGraphHierarchy.RunFlow(fq, f2e, _edgeDiff, (int[])_allowChanges.Clone(), maxIterations, minCostAtTop);
+    }
+
+    /// <summary>Flow left unrouted by the last <see cref="SolveMaxFlowHierarchical"/> (0 = all constraints closed).</summary>
+    internal long LastUnroutedFlow { get; private set; }
 
     /// <summary>
     /// Diagnostic (plan 08): runs Balance then builds the FIRST capacity-iteration flow graph (edgeCapacity=2)
@@ -986,7 +1176,7 @@ public sealed class QuadriFlowSolver
         }
 
         // A quad is two triangles sharing a (±1,±1) diagonal; collect both halves per diagonal.
-        var quads = new Dictionary<long, (int[] First, int[]? Second)>();
+        var quads = new Dictionary<long, (int[] First, int[]? Second)>(PackedEdgeComparer.Instance);
         Span<int> corners = stackalloc int[3];
         for (int f = 0; f < _mesh.FaceCount; f++)
         {
