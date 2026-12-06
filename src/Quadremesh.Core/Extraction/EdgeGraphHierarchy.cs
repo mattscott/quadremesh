@@ -137,6 +137,193 @@ internal sealed class EdgeGraphHierarchy
         return new CoarseEdgeGraph(h._f2e[last], h._e2f[last], h._edgeDiff[last], h._fq[last], faceToFine);
     }
 
+    /// <summary>
+    /// QuadriFlow's multi-level integer flow (<c>Optimizer::optimize_integer_constraints</c> with a hierarchy): collapse
+    /// every zero-offset edge into a coarse edge graph (<see cref="DownsampleEdgeGraph"/>), route the face-constraint
+    /// divergence with a max flow on the coarsest level, push the offsets down one level at a time and re-route only
+    /// what is left there; the capacity-growth retries run on the finest level only, as in the reference. On a dense
+    /// field mesh almost every edge has a zero offset, so the coarsest graph is about the size of the quad lattice
+    /// (≈100K nodes instead of millions) and the fine levels have little or nothing left to route.
+    /// Returns the flow left unrouted on the finest level (0 = every constraint closed).
+    /// </summary>
+    public static long RunFlow(int[][] fq, int[][] f2e, Vec2i[] edgeDiff, int[] allow, int maxIterations = 10, bool minCostAtTop = false)
+    {
+        var h = new EdgeGraphHierarchy();
+        h.DownsampleEdgeGraph(
+            new List<int[]>(fq), new List<int[]>(f2e), new List<Vec2i>(edgeDiff), new List<int>(allow), -1);
+        long left = 0;
+        int edgeCapacity = 2;
+        for (int level = h._toUpperEdges.Count; level >= 0; level--)
+        {
+            List<int[]> lfq = h._fq[level], lf2e = h._f2e[level];
+            List<Vec2i> diff = h._edgeDiff[level];
+            List<int> lallow = h._allow[level];
+            for (int iter = 0; iter < maxIterations; iter++)
+            {
+                (long routed, long supply) = RouteLevel(lfq, lf2e, diff, lallow, edgeCapacity, minCostAtTop && level == h._toUpperEdges.Count);
+                left = supply - routed;
+                if (left == 0 || level != 0)
+                {
+                    break;
+                }
+
+                edgeCapacity++;
+            }
+
+            if (level > 0)
+            {
+                List<Vec2i> fine = h._edgeDiff[level - 1];
+                int[] toUpper = h._toUpperEdges[level - 1];
+                int[] toUpperOrients = h._toUpperOrients[level - 1];
+                for (int i = 0; i < toUpper.Length; i++)
+                {
+                    if (toUpper[i] >= 0)
+                    {
+                        fine[i] = Lattice2D.Rshift90(diff[toUpper[i]], (4 - toUpperOrients[i]) % 4);
+                    }
+                }
+            }
+        }
+
+        List<Vec2i> fine0 = h._edgeDiff[0];
+        for (int e = 0; e < edgeDiff.Length; e++)
+        {
+            edgeDiff[e] = fine0[e];
+        }
+
+        return left;
+    }
+
+    /// <summary>One max-flow round on one level (the reference's per-level graph); updates <paramref name="diff"/>.</summary>
+    private static (long Routed, long Supply) RouteLevel(
+        List<int[]> fq, List<int[]> f2e, List<Vec2i> diff, List<int> allow, int edgeCapacity, bool minCost = false)
+    {
+        int components = diff.Count * 2;
+        var c0 = new int[components];
+        var s0 = new int[components];
+        var c1 = new int[components];
+        var s1 = new int[components];
+        Array.Fill(c0, -1);
+        Array.Fill(c1, -1);
+        int nC = f2e.Count * 2;
+        var initial = new int[nC];
+        for (int f = 0; f < f2e.Count; f++)
+        {
+            for (int j = 0; j < 3; j++)
+            {
+                int e = f2e[f][j];
+                Vec2i index = Lattice2D.Rshift90(new Vec2i((e * 2) + 1, (e * 2) + 2), fq[f][j]);
+                for (int k = 0; k < 2; k++)
+                {
+                    int signed = index[k];
+                    int abs = System.Math.Abs(signed);
+                    int sgn = signed / abs;
+                    int ind = abs - 1;
+                    int eq = (f * 2) + k;
+                    if (c0[ind] == -1)
+                    {
+                        c0[ind] = eq;
+                        s0[ind] = sgn;
+                    }
+                    else
+                    {
+                        c1[ind] = eq;
+                        s1[ind] = sgn;
+                    }
+
+                    initial[eq] += sgn * diff[ind / 2][ind % 2];
+                }
+            }
+        }
+
+        int sink = nC + 1;
+        var mf = new Acceleration.MaxFlow(nC + 2);
+        var ns = minCost ? new Acceleration.NetworkSimplex() : null;
+        ns?.Resize(nC + 2);
+        for (int i = 0; i < components; i++)
+        {
+            if (allow[i] == 0 || c0[i] == -1 || c1[i] == -1 || s0[i] != -s1[i])
+            {
+                continue;
+            }
+
+            int v1 = c0[i], v2 = c1[i];
+            if (s0[i] < 0)
+            {
+                (v1, v2) = (v2, v1);
+            }
+
+            int cur = diff[i / 2][i % 2];
+            int capF, capR;
+            if (allow[i] == 1)
+            {
+                capF = System.Math.Max(0, cur + edgeCapacity);
+                capR = System.Math.Max(0, -cur + edgeCapacity);
+            }
+            else if (cur > 0)
+            {
+                capF = System.Math.Max(0, cur - 1);
+                capR = System.Math.Max(0, -cur + edgeCapacity);
+            }
+            else
+            {
+                capF = System.Math.Max(0, cur + edgeCapacity);
+                capR = System.Math.Max(0, -cur - 1);
+            }
+
+            if (ns is not null)
+            {
+                ns.AddEdge(v1 + 1, v2 + 1, capF, capR, i, 1);
+            }
+            else
+            {
+                mf.AddEdge(v1 + 1, v2 + 1, capF, capR, i);
+            }
+        }
+
+        long supply = 0;
+        for (int c = 0; c < nC; c++)
+        {
+            if (initial[c] > 0)
+            {
+                if (ns is not null) { ns.AddEdge(0, c + 1, initial[c], 0, -1, 1); } else { mf.AddEdge(0, c + 1, initial[c], 0, -1); }
+                supply += initial[c];
+            }
+            else if (initial[c] < 0)
+            {
+                if (ns is not null) { ns.AddEdge(c + 1, sink, -initial[c], 0, -1, 1); } else { mf.AddEdge(c + 1, sink, -initial[c], 0, -1); }
+            }
+        }
+
+        if (supply == 0)
+        {
+            return (0, 0);
+        }
+
+        var delta = new int[components];
+        long routed;
+        if (ns is not null)
+        {
+            routed = ns.Compute(initialPivots: true);
+            ns.ApplyTo(delta);
+        }
+        else
+        {
+            routed = mf.Compute(0, sink);
+            mf.ApplyTo(delta);
+        }
+        for (int comp = 0; comp < components; comp++)
+        {
+            if (delta[comp] != 0)
+            {
+                Vec2i d = diff[comp / 2];
+                diff[comp / 2] = comp % 2 == 0 ? new Vec2i(d.X + delta[comp], d.Y) : new Vec2i(d.X, d.Y + delta[comp]);
+            }
+        }
+
+        return (routed, supply);
+    }
+
     /// <summary>Coarsest-level edge graph for faithful extraction. See <see cref="BuildForExtraction"/>.</summary>
     internal sealed class CoarseEdgeGraph
     {

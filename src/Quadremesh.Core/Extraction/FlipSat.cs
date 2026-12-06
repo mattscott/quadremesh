@@ -34,6 +34,9 @@ internal static class FlipSat
 
     internal static int LastSkippedLarge { get; private set; }
 
+    /// <summary>Groups skipped because an offset was outside {-1, 0, +1} (subdivision hit its cap) in the last run.</summary>
+    internal static int LastSkippedRange { get; private set; }
+
     internal static int LastMaxGroupEdges { get; private set; }
 
     /// <summary>
@@ -423,6 +426,7 @@ internal static class FlipSat
         LastUnsat = 0;
         LastTimeout = 0;
         LastSkippedLarge = 0;
+        LastSkippedRange = 0;
         LastMaxGroupEdges = 0;
         for (int g = 0; g < numGroup; g++)
         {
@@ -430,6 +434,15 @@ internal static class FlipSat
             if (numEdgesFlexible[g] > MaxGroupEdges)
             {
                 LastSkippedLarge++;
+                continue;
+            }
+
+            // The SAT encoding is three-valued ({-1, 0, +1}). If subdivision stopped at its split cap, some offsets can
+            // still be ±2 or more; such a group cannot be encoded. Leave it, like an oversized group, instead of
+            // indexing past the literal table.
+            if (values[g].Any(v => v < -1 || v > 1))
+            {
+                LastSkippedRange++;
                 continue;
             }
 

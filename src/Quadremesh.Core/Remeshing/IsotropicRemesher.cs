@@ -339,9 +339,9 @@ public static class IsotropicRemesher
         int cap = dyn.VertexCapacity;
 
         // Per undirected edge, accumulate its (≤2) incident face normals.
-        var n0 = new Dictionary<long, Vector3>();
-        var n1 = new Dictionary<long, Vector3>();
-        var count = new Dictionary<long, int>();
+        var n0 = new Dictionary<long, Vector3>(PackedEdgeComparer.Instance);
+        var n1 = new Dictionary<long, Vector3>(PackedEdgeComparer.Instance);
+        var count = new Dictionary<long, int>(PackedEdgeComparer.Instance);
         for (int t = 0; t < dyn.TriangleCapacity; t++)
         {
             if (dyn.TriangleRemoved(t))
@@ -483,7 +483,7 @@ public static class IsotropicRemesher
     /// <summary>Snapshots the current unique undirected edges (each as an ordered pair a &lt; b).</summary>
     private static List<(int A, int B)> CollectEdges(DynamicTriangleMesh dyn)
     {
-        var seen = new HashSet<long>();
+        var seen = new HashSet<long>(PackedEdgeComparer.Instance);
         var edges = new List<(int, int)>();
         for (int t = 0; t < dyn.TriangleCapacity; t++)
         {

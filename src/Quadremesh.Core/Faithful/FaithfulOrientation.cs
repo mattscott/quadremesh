@@ -61,7 +61,7 @@ internal sealed class FaithfulOrientation
     }
 
     // compat_orientation_extrinsic_4: align q1's cross to q0's, with the 1e-6 tie hysteresis.
-    private static (Vector3 First, Vector3 Second) CompatOrient(Vector3 q0, Vector3 n0, Vector3 q1, Vector3 n1)
+    internal static (Vector3 First, Vector3 Second) CompatOrient(Vector3 q0, Vector3 n0, Vector3 q1, Vector3 n1)
     {
         Vector3 a0 = q0;
         Vector3 a1 = Vector3.Cross(n0, q0);
@@ -92,7 +92,7 @@ internal sealed class FaithfulOrientation
     }
 
     // compat_orientation_extrinsic_index_4: integer rotation indices (strict argmax; +2 if dp<0).
-    private static (int First, int Second) CompatIndex(Vector3 q0, Vector3 n0, Vector3 q1, Vector3 n1)
+    internal static (int First, int Second) CompatIndex(Vector3 q0, Vector3 n0, Vector3 q1, Vector3 n1)
     {
         Vector3 a0 = q0;
         Vector3 a1 = Vector3.Cross(n0, q0);
@@ -138,7 +138,16 @@ internal sealed class FaithfulOrientation
     /// </summary>
     public static Result Solve(
         Vector3[][] n, int[][][] adjId, double[][][] adjW, int[][][] phases, int[][,] toUpper,
-        double scale, int[][] faces, uint seed)
+        double scale, int[][] faces, uint seed) => Solve(n, adjId, adjW, phases, toUpper, scale, faces, seed, null, null);
+
+    /// <summary>
+    /// <see cref="Solve(Vector3[][], int[][][], double[][][], int[][][], int[][,], double, int[][], uint)"/> with QuadriFlow's
+    /// orientation constraints (<c>mCQ</c>/<c>mCQw</c> per level, e.g. from -boundary): after averaging its neighbours, a
+    /// constrained node blends toward its constraint direction by its weight.
+    /// </summary>
+    public static Result Solve(
+        Vector3[][] n, int[][][] adjId, double[][][] adjW, int[][][] phases, int[][,] toUpper,
+        double scale, int[][] faces, uint seed, Vector3[][]? cq, double[][]? cqw)
     {
         var solver = new FaithfulOrientation();
         int levels = n.Length;
@@ -174,7 +183,7 @@ internal sealed class FaithfulOrientation
             {
                 foreach (int[] group in ph)
                 {
-                    foreach (int i in group)
+                    PhaseLoop.Run(group, i =>
                     {
                         Vector3 nI = nLevel[i];
                         double weightSum = 0.0;
@@ -201,11 +210,27 @@ internal sealed class FaithfulOrientation
                             }
                         }
 
+                        if (cqw is not null && cq is not null)
+                        {
+                            float cw = (float)cqw[level][i];
+                            if (cw != 0)
+                            {
+                                (Vector3 first, Vector3 second) = CompatOrient(sum, nI, cq[level][i], nI);
+                                sum = (first * (1 - cw)) + (second * cw);
+                                sum -= nI * Vector3.Dot(nI, sum);
+                                float norm = (float)sum.Length;
+                                if (norm > Rcpoverflow)
+                                {
+                                    sum /= norm;
+                                }
+                            }
+                        }
+
                         if (weightSum > 0)
                         {
                             qLevel[i] = sum;
                         }
-                    }
+                    });
                 }
             }
 

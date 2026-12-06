@@ -26,7 +26,7 @@ public sealed class DynamicTriangleMesh
     private readonly Stack<int> _freeTris = new();
 
     // Directed edge (a -> b) -> triangle that contains it. Manifold invariant: at most one.
-    private readonly Dictionary<long, int> _edgeToTri = new();
+    private readonly Dictionary<long, int> _edgeToTri = new(PackedEdgeComparer.Instance);
 
     /// <summary>Number of triangles dropped during construction because they violated manifoldness.</summary>
     public int DroppedTriangles { get; private set; }

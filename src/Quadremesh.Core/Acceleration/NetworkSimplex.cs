@@ -68,6 +68,7 @@ internal sealed class NetworkSimplex
     /// <summary>Sets the node count (nodes are 0..n-1; the reference's super-source = 0, super-sink = n-1).</summary>
     public void Resize(int nodeCount) => _nodeNum = nodeCount;
 
+
     /// <summary>
     /// Adds an undirected pair like LEMON's helper: a forward arc x→y with capacity <paramref name="c"/> and
     /// a reverse arc y→x with capacity <paramref name="rc"/> (each only if its capacity is non-zero), both
@@ -97,12 +98,20 @@ internal sealed class NetworkSimplex
     }
 
     /// <summary>Runs Preflow (max-flow value) then NetworkSimplex (min-cost flow of that value). Returns maxflow.</summary>
-    public long Compute()
+    public long Compute() => Compute(initialPivots: true);
+
+    /// <summary>
+    /// <see cref="Compute()"/>; <paramref name="initialPivots"/> = false skips LEMON's warm-start heuristic. That
+    /// heuristic is only an acceleration: the result has the same minimum cost (with ties possibly broken
+    /// differently). When the max flow is tiny it is a big slowdown instead — every arc whose capacity covers the
+    /// flow becomes a pivot candidate (fandisk -sharp: 124k pivots, ~35 s to route one unit).
+    /// </summary>
+    public long Compute(bool initialPivots)
     {
         long maxflow = MaxFlowValue();
         BuildInternalArcs();
         Init(maxflow);
-        if (!InitialPivots())
+        if (initialPivots && !InitialPivots())
         {
             throw new System.InvalidOperationException("NetworkSimplex: unbounded (initialPivots).");
         }
@@ -131,23 +140,135 @@ internal sealed class NetworkSimplex
         }
     }
 
-    // --- Preflow: only the max-flow VALUE is needed (it is unique). Reuse the non-recursive MinCostFlow
-    //     (cost 0 → plain max flow) so we don't blow the stack on dense meshes (dragon, 250k nodes). --------
+    // --- Preflow: only the max-flow VALUE is needed (it is unique, so any exact max-flow algorithm gives the
+    //     reference's value and leaves the NetworkSimplex result bit-identical). This used successive shortest
+    //     augmenting paths (MinCostFlow at zero cost), which can take one search per unit of flow and dominated
+    //     the locked -sharp solve (~9 s per call on fandisk). Dinic's algorithm with an explicit stack (no
+    //     recursion: the dragon has ~250k nodes) computes the same value in near-linear time in practice. --------
     private long MaxFlowValue()
     {
-        var mcf = new MinCostFlow();
-        for (int i = 0; i < _nodeNum; i++)
+        int n = _nodeNum;
+        int m = _insSource.Count;
+        int source = 0;
+        int sink = n - 1;
+
+        // Residual graph in CSR form; arc 2k is forward (capacity c), 2k+1 its zero-capacity reverse.
+        var degree = new int[n + 1];
+        for (int k = 0; k < m; k++)
         {
-            mcf.AddNode();
+            degree[_insSource[k] + 1]++;
+            degree[_insTarget[k] + 1]++;
         }
 
-        for (int k = 0; k < _insSource.Count; k++)
+        for (int i = 0; i < n; i++)
         {
-            mcf.AddEdge(_insSource[k], _insTarget[k], _insCap[k], 0);
+            degree[i + 1] += degree[i];
         }
 
-        (long flow, _) = mcf.MinCostMaxFlow(0, _nodeNum - 1);
-        return flow;
+        var head = (int[])degree.Clone();
+        var fill = (int[])degree.Clone();
+        var to = new int[2 * m];
+        var cap = new long[2 * m];
+        var rev = new int[2 * m];
+        for (int k = 0; k < m; k++)
+        {
+            int u = _insSource[k];
+            int v = _insTarget[k];
+            int a = fill[u]++;
+            int b = fill[v]++;
+            to[a] = v;
+            cap[a] = _insCap[k];
+            rev[a] = b;
+            to[b] = u;
+            cap[b] = 0;
+            rev[b] = a;
+        }
+
+        var level = new int[n];
+        var it = new int[n];
+        var queue = new int[n];
+        var pathArc = new int[n];
+        long flow = 0;
+        while (true)
+        {
+            Array.Fill(level, -1);
+            level[source] = 0;
+            int qh = 0, qt = 0;
+            queue[qt++] = source;
+            while (qh < qt)
+            {
+                int u = queue[qh++];
+                for (int a = head[u]; a < head[u + 1]; a++)
+                {
+                    if (cap[a] > 0 && level[to[a]] < 0)
+                    {
+                        level[to[a]] = level[u] + 1;
+                        queue[qt++] = to[a];
+                    }
+                }
+            }
+
+            if (level[sink] < 0)
+            {
+                return flow;
+            }
+
+            Array.Copy(head, it, n);
+
+            // Blocking flow: walk forward along level-increasing arcs, retreating from dead ends.
+            int depth = 0;
+            int node = source;
+            while (true)
+            {
+                if (node == sink)
+                {
+                    long push = long.MaxValue;
+                    for (int d = 0; d < depth; d++)
+                    {
+                        push = System.Math.Min(push, cap[pathArc[d]]);
+                    }
+
+                    for (int d = 0; d < depth; d++)
+                    {
+                        cap[pathArc[d]] -= push;
+                        cap[rev[pathArc[d]]] += push;
+                    }
+
+                    flow += push;
+                    depth = 0;
+                    node = source;
+                    continue;
+                }
+
+                bool advanced = false;
+                for (; it[node] < head[node + 1]; it[node]++)
+                {
+                    int a = it[node];
+                    if (cap[a] > 0 && level[to[a]] == level[node] + 1)
+                    {
+                        pathArc[depth++] = a;
+                        node = to[a];
+                        advanced = true;
+                        break;
+                    }
+                }
+
+                if (advanced)
+                {
+                    continue;
+                }
+
+                if (node == source)
+                {
+                    break; // no more augmenting paths in this level graph
+                }
+
+                level[node] = -1; // dead end: prune it from this phase
+                depth--;
+                node = to[rev[pathArc[depth]]];
+                it[node]++;
+            }
+        }
     }
 
     // --- Arc mixing (SmartDigraph default): assign internal ids scattering by `skip`, iterating arcs in

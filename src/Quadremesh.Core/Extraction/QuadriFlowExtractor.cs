@@ -227,7 +227,7 @@ public sealed class QuadriFlowExtractor
         var cfCorners = new List<(int A, int B, int C)>();
         var cfDiff = new List<(Vec2i, Vec2i, Vec2i)>();
         var cfOrient = new List<(int, int, int)>();
-        var coarseEdge = new Dictionary<long, int>();
+        var coarseEdge = new Dictionary<long, int>(PackedEdgeComparer.Instance);
         var f2e = new List<int[]>();
         for (int f = 0; f < _mesh.FaceCount; f++)
         {
@@ -515,7 +515,7 @@ public sealed class QuadriFlowExtractor
     {
         // Drop degenerate coarse triangles.
         int cfCount = tv.GetLength(0);
-        var quads = new Dictionary<long, (int[] First, int[]? Second)>();
+        var quads = new Dictionary<long, (int[] First, int[]? Second)>(PackedEdgeComparer.Instance);
         for (int i = 0; i < cfCount; i++)
         {
             if (tv[i, 0] == tv[i, 1] || tv[i, 1] == tv[i, 2] || tv[i, 0] == tv[i, 2])
@@ -546,14 +546,17 @@ public sealed class QuadriFlowExtractor
             }
         }
 
-        // Output vertex positions = centroid of the coarse vertex's original vertices.
+        // Output vertex positions = centroid of the coarse vertex's members. The faithful path averages the
+        // position-field anchors (O), exactly as QuadriFlow's AdvancedExtractQuad builds O_compact
+        // (parametrizer-flip.cpp); averaging the mesh positions (V) instead pulls every corner straddling a
+        // crease into the bevel. The shipped path keeps its original V average.
         var accum = new Vector3[numV];
         var count = new int[numV];
         var coarseAccum = new Vector3[_coarseVertexCount];
         var coarseCount = new int[_coarseVertexCount];
         for (int v = 0; v < _mesh.VertexCount; v++)
         {
-            coarseAccum[_coarseOf[v]] += _mesh.Position(v);
+            coarseAccum[_coarseOf[v]] += _faithfulCoarsening ? _mesh.Anchor(v) : _mesh.Position(v);
             coarseCount[_coarseOf[v]]++;
         }
 
@@ -588,12 +591,38 @@ public sealed class QuadriFlowExtractor
         DiagUnpairedDiagonals = unpaired;
         DiagDegenerateDiagonals = degenerate;
 
-        return Compact(outPos, faces);
+        QuadMesh result = Compact(outPos, faces, out int[] remap);
+
+        // Field-vertex membership of every output vertex (QuadriFlow's Vset), for the post-extraction
+        // position optimisation.
+        var byGroup = new List<int>[_coarseVertexCount];
+        for (int v = 0; v < _mesh.VertexCount; v++)
+        {
+            (byGroup[_coarseOf[v]] ??= new List<int>()).Add(v);
+        }
+
+        var members = new int[result.VertexCount][];
+        for (int i = 0; i < numV; i++)
+        {
+            if (remap[i] >= 0)
+            {
+                members[remap[i]] = byGroup[outGroup[i]]?.ToArray() ?? Array.Empty<int>();
+            }
+        }
+
+        VertexMembers = members;
+        return result;
     }
 
-    private static QuadMesh Compact(Vector3[] outPos, List<int[]> faces)
+    /// <summary>
+    /// After <see cref="Extract"/>: for each output vertex, the integer-grid field vertices merged into it
+    /// (QuadriFlow's <c>Vset</c>).
+    /// </summary>
+    internal int[][] VertexMembers { get; private set; } = Array.Empty<int[]>();
+
+    private static QuadMesh Compact(Vector3[] outPos, List<int[]> faces, out int[] remap)
     {
-        var remap = new int[outPos.Length];
+        remap = new int[outPos.Length];
         Array.Fill(remap, -1);
         var positions = new List<Vector3>();
         var compact = new List<int[]>(faces.Count);

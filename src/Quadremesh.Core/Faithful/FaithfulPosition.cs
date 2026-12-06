@@ -76,7 +76,7 @@ internal sealed class FaithfulPosition
             + (t * System.Math.Round(Vector3.Dot(t, d) * invScaleY, MidpointRounding.AwayFromZero) * scaleY);
     }
 
-    private static (Vector3 First, Vector3 Second) CompatPosition(
+    internal static (Vector3 First, Vector3 Second) CompatPosition(
         Vector3 p0, Vector3 n0, Vector3 q0, Vector3 o0,
         Vector3 p1, Vector3 n1, Vector3 q1, Vector3 o1,
         double scaleX, double scaleY, double invScaleX, double invScaleY,
@@ -117,7 +117,18 @@ internal sealed class FaithfulPosition
     /// </summary>
     public static Vector3[] Solve(
         Vector3[][] v, Vector3[][] n, Vector3[][] q, int[][][] adjId, double[][][] adjW,
-        int[][][] phases, int[][,] toUpper, double scale, uint seed)
+        int[][][] phases, int[][,] toUpper, double scale, uint seed) =>
+        Solve(v, n, q, adjId, adjW, phases, toUpper, scale, seed, null, null, null);
+
+    /// <summary>
+    /// <see cref="Solve(Vector3[][], Vector3[][], Vector3[][], int[][][], double[][][], int[][][], int[][,], double, uint)"/>
+    /// with QuadriFlow's position constraints (<c>mCO</c>/<c>mCOw</c> with direction <c>mCQ</c>): a constrained node's
+    /// neighbour average is pulled onto the constraint line through its constraint point, by its weight.
+    /// </summary>
+    public static Vector3[] Solve(
+        Vector3[][] v, Vector3[][] n, Vector3[][] q, int[][][] adjId, double[][][] adjW,
+        int[][][] phases, int[][,] toUpper, double scale, uint seed,
+        Vector3[][]? co, double[][]? cow, Vector3[][]? cq, double[][]? levelScale = null)
     {
         var solver = new FaithfulPosition();
         int levels = v.Length;
@@ -135,7 +146,8 @@ internal sealed class FaithfulPosition
                 _ = solver.Rand(); // angle (consumed by mQ init; advances the stream)
                 double x = ((double)solver.Rand() / RandMax * 2.0) - 1.0;
                 double y = ((double)solver.Rand() / RandMax * 2.0) - 1.0;
-                o[l][j] = v[l][j] + (((s * x) + (t * y)) * scale);
+                double sj = levelScale is null ? scale : scale * levelScale[l][j];
+                o[l][j] = v[l][j] + (((s * x) + (t * y)) * sj);
             }
         }
 
@@ -150,16 +162,17 @@ internal sealed class FaithfulPosition
             double[][] adjWl = adjW[level];
             int[][] ph = phases[level];
 
-            double scaleX = scale, scaleY = scale;
-            double invScaleX = 1.0 / scaleX;
-            double invScaleY = 1.0 / scaleY;
-
             for (int iter = 0; iter < levelIterations; iter++)
             {
                 foreach (int[] group in ph)
                 {
-                    foreach (int i in group)
+                    PhaseLoop.Run(group, i =>
                     {
+                        double scaleX = levelScale is null ? scale : scale * levelScale[level][i];
+                        double scaleY = scaleX;
+                        double invScaleX = 1.0 / scaleX;
+                        double invScaleY = invScaleX;
+
                         Vector3 nI = nL[i];
                         Vector3 vI = vL[i];
                         Vector3 qI = NormalizeOrSelf(qL[i]);
@@ -177,9 +190,10 @@ internal sealed class FaithfulPosition
 
                             int j = ids[kk];
                             Vector3 qJ = NormalizeOrSelf(qL[j]);
+                            double sJ = levelScale is null ? scaleX : scale * levelScale[level][j];
                             (Vector3 first, Vector3 second) = CompatPosition(
                                 vI, nI, qI, sum, vL[j], nL[j], qJ, oL[j],
-                                scaleX, scaleY, invScaleX, invScaleY, scaleX, scaleY, invScaleX, invScaleY);
+                                scaleX, scaleY, invScaleX, invScaleY, sJ, sJ, 1.0 / sJ, 1.0 / sJ);
 
                             sum = (first * weightSum) + (second * weight);
                             weightSum += weight;
@@ -191,11 +205,24 @@ internal sealed class FaithfulPosition
                             sum -= Vector3.Dot(nI, sum - vI) * nI;
                         }
 
+                        if (cow is not null && co is not null && cq is not null)
+                        {
+                            float cw = (float)cow[level][i];
+                            if (cw != 0)
+                            {
+                                Vector3 cq0 = cq[level][i];
+                                Vector3 d = co[level][i] - sum;
+                                d -= Vector3.Dot(cq0, d) * cq0;
+                                sum += cw * d;
+                                sum -= Vector3.Dot(nI, sum - vI) * nI;
+                            }
+                        }
+
                         if (weightSum > 0)
                         {
                             oL[i] = PositionRound4(sum, qI, nI, vI, scaleX, scaleY, invScaleX, invScaleY);
                         }
-                    }
+                    });
                 }
             }
 

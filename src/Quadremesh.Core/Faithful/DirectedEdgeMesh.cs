@@ -201,6 +201,258 @@ internal sealed class DirectedEdgeMesh
         SharpEdges = new bool[nf * deg];
     }
 
+    /// <summary>
+    /// Marks crease directed edges, exactly as QuadriFlow's <c>ComputeSharpEdges</c> (parametrizer-mesh.cpp) with
+    /// <c>-sharp</c>: an edge is sharp when its two face normals meet at more than 60 degrees. For a boundary
+    /// edge the reference reads face <c>-1 / 3 == 0</c>'s normal; integer division matches that here. Call before
+    /// <see cref="ComputeSmoothNormal"/> so the normal fan breaks at creases.
+    /// </summary>
+    public void ComputeSharpEdges(double angleDegrees = 60.0) => ComputeSharpEdges(markBoundary: false, markDihedral: true, angleDegrees);
+
+    /// <summary>
+    /// QuadriFlow's <c>ComputeSharpEdges</c> with both flags: <paramref name="markBoundary"/> (-boundary) marks every
+    /// boundary dedge; <paramref name="markDihedral"/> (-sharp) adds the dihedral creases.
+    /// </summary>
+    public void ComputeSharpEdges(bool markBoundary, bool markDihedral, double angleDegrees = 60.0)
+    {
+        int nf = F.Length;
+        var faceNormals = new Vector3[nf];
+        for (int f = 0; f < nf; f++)
+        {
+            Vector3 p1 = V[F[f][0]];
+            Vector3 p2 = V[F[f][1]];
+            Vector3 p3 = V[F[f][2]];
+            Vector3 n = Vector3.Cross(p2 - p1, p3 - p1);
+            faceNormals[f] = n.TryNormalize(out Vector3 unit) ? unit : n;
+        }
+
+        double cosThres = System.Math.Cos(angleDegrees / 180.0 * 3.141592654);
+        var sharp = new bool[nf * 3];
+        if (markBoundary)
+        {
+            for (int i = 0; i < sharp.Length; i++)
+            {
+                if (E2E[i] == -1)
+                {
+                    sharp[i] = true;
+                }
+            }
+        }
+
+        if (!markDihedral)
+        {
+            SharpEdges = sharp;
+            return;
+        }
+
+        for (int i = 0; i < sharp.Length; i++)
+        {
+            int re = E2E[i];
+            if (Vector3.Dot(faceNormals[i / 3], faceNormals[re / 3]) < cosThres)
+            {
+                sharp[i] = true;
+            }
+        }
+
+        SharpEdges = sharp;
+    }
+
+    /// <summary>
+    /// Keeps a crease dedge only if the fold is still there at the lattice scale: each side's normal is the
+    /// area-weighted mean over the faces within <paramref name="radius"/> of surface distance on that side (the walk
+    /// does not cross crease candidates, so the two sides of a real feature line stay separate), and the edge stays
+    /// sharp only if those two mean normals still differ by more than <paramref name="angleDegrees"/>. On dense
+    /// generated or scanned meshes the per-triangle test fires on surface noise (hundreds of thousands of locks on a
+    /// 4M-triangle character, which wrecks the integer solve); averaged over a quarter quad that noise cancels out.
+    /// Coarse meshes whose triangles are larger than the radius see only the two faces themselves, so their creases
+    /// are unchanged. A side fenced in by other candidates (reaching under 15% of the disk) is judged by looking past the
+    /// fence: a noise spike has the same surface beyond it on both sides, a rounded rim (parallel crease lines) has the
+    /// sheet's other face. Returns the number of dedges un-marked. Not part of QuadriFlow.
+    /// </summary>
+    public int ValidateSharpAtScale(double radius, double angleDegrees = 60.0)
+    {
+        if (radius <= 0.0 || SharpEdges.Length == 0)
+        {
+            return 0;
+        }
+
+        int nf = F.Length;
+        var normal = new Vector3[nf];
+        var area = new double[nf];
+        var centre = new Vector3[nf];
+        for (int f = 0; f < nf; f++)
+        {
+            Vector3 a = V[F[f][0]], b = V[F[f][1]], c = V[F[f][2]];
+            Vector3 n = Vector3.Cross(b - a, c - a);
+            area[f] = 0.5 * n.Length;
+            normal[f] = n.TryNormalize(out Vector3 u) ? u : Vector3.Zero;
+            centre[f] = (a + b + c) / 3.0;
+        }
+
+        (Vector3 N, double Area) SideNormal(int start, int[] mark, int stamp, Stack<int> stack, int blockA = -1, int blockB = -1)
+        {
+            Vector3 sum = normal[start] * area[start];
+            double reached = area[start];
+            mark[start] = stamp;
+            stack.Clear();
+            stack.Push(start);
+            while (stack.Count > 0)
+            {
+                int f = stack.Pop();
+                for (int k = 0; k < 3; k++)
+                {
+                    int d = (f * 3) + k;
+                    int o = E2E[d];
+                    if (o < 0 || d == blockA || d == blockB || (blockA < 0 && SharpEdges[d]))
+                    {
+                        continue; // normal walk: stop at crease candidates; fence-crossing walk: stop only at the tested edge
+                    }
+
+                    int g = o / 3;
+                    if (mark[g] == stamp || (centre[g] - centre[start]).Length > radius)
+                    {
+                        continue;
+                    }
+
+                    mark[g] = stamp;
+                    sum += normal[g] * area[g];
+                    reached += area[g];
+                    stack.Push(g);
+                }
+            }
+
+            return (sum.TryNormalize(out Vector3 u) ? u : normal[start], reached);
+        }
+
+        // A side must reach a real area: a true crease side covers about half the disk of this radius, while a noise
+        // spike whose every edge is a candidate is fenced in and covers only a sliver.
+        double minSideArea = 0.15 * System.Math.PI * radius * radius;
+        double cosThres = System.Math.Cos(angleDegrees / 180.0 * System.Math.PI);
+        var keep = new bool[SharpEdges.Length];
+        int nd = SharpEdges.Length;
+        Parallel.For(
+            0,
+            nd,
+            () => (Mark: new int[nf], Stamp: new int[1], Stack: new Stack<int>()),
+            (i, _, st) =>
+            {
+                int re = E2E[i];
+                if (!SharpEdges[i] || re < 0)
+                {
+                    keep[i] = SharpEdges[i];
+                    return st;
+                }
+
+                st.Stamp[0] += 2;
+                (Vector3 n0, double a0) = SideNormal(i / 3, st.Mark, st.Stamp[0], st.Stack);
+                (Vector3 n1, double a1) = SideNormal(re / 3, st.Mark, st.Stamp[0] + 1, st.Stack);
+                if (a0 < minSideArea || a1 < minSideArea)
+                {
+                    // A side fenced in by other candidates: look past the fence (never back across this edge). Beyond a
+                    // noise spike lies the same surface on both sides (normals agree -> drop); beyond a strip between
+                    // parallel crease lines on a rounded rim lies the sheet's other face (still folded -> keep).
+                    st.Stamp[0] += 2;
+                    if (a0 < minSideArea)
+                    {
+                        n0 = SideNormal(i / 3, st.Mark, st.Stamp[0], st.Stack, i, re).N;
+                    }
+
+                    if (a1 < minSideArea)
+                    {
+                        n1 = SideNormal(re / 3, st.Mark, st.Stamp[0] + 1, st.Stack, i, re).N;
+                    }
+                }
+
+                keep[i] = Vector3.Dot(n0, n1) < cosThres;
+                return st;
+            },
+            _ => { });
+
+        int dropped = 0;
+        for (int i = 0; i < nd; i++)
+        {
+            int re = E2E[i];
+            bool k = keep[i] && (re < 0 || keep[re]);
+            if (SharpEdges[i] && !k)
+            {
+                dropped++;
+            }
+
+            keep[i] = k;
+        }
+
+        SharpEdges = keep;
+        return dropped;
+    }
+
+    /// <summary>
+    /// Drops crease dedges whose connected crease chain is shorter than <paramref name="minChainLength"/> (both
+    /// directions of an edge are cleared together). Real hard edges form long feature lines; on scanned meshes most
+    /// edges above the angle threshold are short noise fragments, and locking those distorts the quads around them.
+    /// Not part of QuadriFlow (which keeps every edge above 60 degrees); a zero length keeps the reference behaviour.
+    /// </summary>
+    public void FilterShortSharpChains(double minChainLength)
+    {
+        if (minChainLength <= 0.0 || SharpEdges.Length == 0)
+        {
+            return;
+        }
+
+        var parent = new Dictionary<int, int>();
+        int Find(int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+
+            return x;
+        }
+
+        int nd = SharpEdges.Length;
+        for (int i = 0; i < nd; i++)
+        {
+            if (!SharpEdges[i])
+            {
+                continue;
+            }
+
+            int a = F[i / 3][i % 3];
+            int b = F[i / 3][(i + 1) % 3];
+            parent.TryAdd(a, a);
+            parent.TryAdd(b, b);
+            parent[Find(a)] = Find(b);
+        }
+
+        // Each undirected crease edge counted once (from the lower-numbered dedge of the pair).
+        var length = new Dictionary<int, double>();
+        for (int i = 0; i < nd; i++)
+        {
+            if (!SharpEdges[i] || (E2E[i] != -1 && E2E[i] < i))
+            {
+                continue;
+            }
+
+            int a = F[i / 3][i % 3];
+            int b = F[i / 3][(i + 1) % 3];
+            int r = Find(a);
+            length[r] = length.GetValueOrDefault(r) + (V[b] - V[a]).Length;
+        }
+
+        for (int i = 0; i < nd; i++)
+        {
+            if (SharpEdges[i] && length[Find(F[i / 3][i % 3])] < minChainLength)
+            {
+                SharpEdges[i] = false;
+                if (E2E[i] != -1)
+                {
+                    SharpEdges[E2E[i]] = false;
+                }
+            }
+        }
+    }
+
     /// <summary>Angle-weighted smooth vertex normals (parametrizer-mesh.cpp ComputeSmoothNormal).</summary>
     public Vector3[] ComputeSmoothNormal()
     {

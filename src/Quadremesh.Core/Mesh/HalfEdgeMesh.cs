@@ -220,9 +220,9 @@ public sealed class HalfEdgeMesh
         }
 
         // Pass 2: pair twins, register undirected edges, flag non-manifold defects.
-        var directedToHe = new Dictionary<long, int>(nHE);
-        var undirectedToEdge = new Dictionary<long, int>(nHE);
-        var edgeIncidence = new Dictionary<long, int>(nHE);
+        var directedToHe = new Dictionary<long, int>(nHE, PackedEdgeComparer.Instance);
+        var undirectedToEdge = new Dictionary<long, int>(nHE, PackedEdgeComparer.Instance);
+        var edgeIncidence = new Dictionary<long, int>(nHE, PackedEdgeComparer.Instance);
         var edgeV0 = new List<int>(nHE / 2);
         var edgeV1 = new List<int>(nHE / 2);
         var edgeHalfEdge = new List<int>(nHE / 2);

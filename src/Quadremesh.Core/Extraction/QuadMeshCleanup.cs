@@ -38,6 +38,12 @@ internal static class QuadMeshCleanup
 
     // --- quad dedge graph (compute_direct_graph_quad) ---------------------------------------------
 
+    // Robustness bounds. QuadriFlow's FixValence assumes a manifold quad dedge graph; crease locks (-sharp) can
+    // leave pinched fans where a rotation never returns to its start, or repeated passes oscillate. Every fan
+    // rotation is bounded by the dedge count and the repeat-until-stable loops by this many passes; neither bound
+    // is reached on a well-formed mesh, so normal output is unchanged.
+    private const int MaxCleanupPasses = 64;
+
     private static int DedgePrev(int e) => (e / 4 * 4) + ((e + 3) % 4);
 
     private static int DedgeNext(int e) => (e / 4 * 4) + ((e + 1) % 4);
@@ -148,6 +154,7 @@ internal static class QuadMeshCleanup
 
             int start = edge;
             int v2eVal = int.MaxValue;
+            int spin5 = 0;
             do
             {
                 v2eVal = System.Math.Min(v2eVal, edge);
@@ -161,7 +168,7 @@ internal static class QuadMeshCleanup
 
                 edge = prevEdge;
             }
-            while (edge != start);
+            while (edge != start && ++spin5 < (f.Count * 4) + 8);
 
             v2e[i] = v2eVal;
         }
@@ -173,7 +180,7 @@ internal static class QuadMeshCleanup
 
     private static void RemoveValence2(List<Vector3> o, List<int[]> f)
     {
-        while (true)
+        for (int pass = 0; pass < MaxCleanupPasses; pass++)
         {
             (int[] v2e, int[] e2e, _, _) = BuildGraph(o, f);
             var marks = new bool[o.Count];
@@ -190,13 +197,14 @@ internal static class QuadMeshCleanup
 
                 var dedges = new List<int>();
                 int deid = deid0;
+                int spin4 = 0;
                 do
                 {
                     dedges.Add(deid);
                     int deid1 = DedgePrev(deid);
                     deid = e2e[deid1];
                 }
-                while (deid != deid0 && deid != Invalid);
+                while (deid != deid0 && deid != Invalid && ++spin4 < (f.Count * 4) + 8);
 
                 if (dedges.Count != 2)
                 {
@@ -278,18 +286,20 @@ internal static class QuadMeshCleanup
 
                 int deid0 = startDeid;
                 int deid = startDeid;
+                int spin3 = 0;
                 do
                 {
                     groups[deid] = groupId;
                     deid = DedgePrev(deid);
                     deid = e2e[deid];
                 }
-                while (deid != deid0 && deid != Invalid);
+                while (deid != deid0 && deid != Invalid && ++spin3 < (f.Count * 4) + 8);
 
                 if (deid == Invalid)
                 {
                     deid = deid0;
-                    while (e2e[deid] != Invalid)
+                    int spinFan = 0;
+                    while (e2e[deid] != Invalid && ++spinFan < (f.Count * 4) + 8)
                     {
                         deid = e2e[deid];
                         deid = DedgeNext(deid);
@@ -324,7 +334,7 @@ internal static class QuadMeshCleanup
 
     private static void DecreaseValence(List<Vector3> o, List<int[]> f)
     {
-        while (true)
+        for (int pass = 0; pass < MaxCleanupPasses; pass++)
         {
             (int[] v2e, int[] e2e, _, _) = BuildGraph(o, f);
             var marks = new bool[o.Count];
@@ -339,6 +349,7 @@ internal static class QuadMeshCleanup
 
                 int deid = deid0;
                 int count = 0;
+                int spin2 = 0;
                 do
                 {
                     count += 1;
@@ -351,7 +362,7 @@ internal static class QuadMeshCleanup
 
                     deid = DedgeNext(deid1);
                 }
-                while (deid != deid0 && deid != Invalid);
+                while (deid != deid0 && deid != Invalid && ++spin2 < (f.Count * 4) + 8);
 
                 if (deid == Invalid)
                 {
@@ -391,6 +402,7 @@ internal static class QuadMeshCleanup
                 var loopDedges = new List<int>();
                 int deid = deid0;
                 bool marked = false;
+                int spin1 = 0;
                 do
                 {
                     int v = f[deid / 4][(deid + 1) % 4];
@@ -409,7 +421,7 @@ internal static class QuadMeshCleanup
 
                     deid = DedgeNext(deid1);
                 }
-                while (deid != deid0 && deid != Invalid);
+                while (deid != deid0 && deid != Invalid && ++spin1 < (f.Count * 4) + 8);
 
                 if (marked)
                 {

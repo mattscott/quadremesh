@@ -25,10 +25,20 @@ internal static class QuadHoleFiller
     // Diagnostics for the foldover/hole investigation.
     internal static List<int> LastLoopSizes { get; } = new();
 
+    /// <summary>Boundary loops skipped because the walk hit a pinched vertex (diagnostic, last <see cref="Fill"/>).</summary>
+    internal static int LastUnwalkableLoops { get; private set; }
+
     internal static int LastQuadsAdded { get; private set; }
 
     /// <summary>Fills small boundary-loop holes; returns the (possibly augmented) mesh.</summary>
-    public static QuadMesh Fill(QuadMesh mesh)
+    public static QuadMesh Fill(QuadMesh mesh) => Fill(mesh, isOpening: null);
+
+    /// <summary>
+    /// <see cref="Fill(QuadMesh)"/>, leaving alone any loop <paramref name="isOpening"/> reports as a genuine opening
+    /// of the input (given the loop's vertex positions). QuadriFlow fills every short loop; on an open scan that also
+    /// seals small real openings, which this predicate prevents.
+    /// </summary>
+    public static QuadMesh Fill(QuadMesh mesh, Func<IReadOnlyList<Vector3>, bool>? isOpening)
     {
         ArgumentNullException.ThrowIfNull(mesh);
 
@@ -56,7 +66,7 @@ internal static class QuadHoleFiller
 
         // Quad_edges: every directed edge currently present. A candidate fill quad is rejected if it
         // would re-add one (that would fold the new quad back onto an existing face).
-        var quadEdges = new HashSet<long>();
+        var quadEdges = new HashSet<long>(PackedEdgeComparer.Instance);
         foreach (int[] q in faces)
         {
             for (int j = 0; j < 4; j++)
@@ -68,6 +78,7 @@ internal static class QuadHoleFiller
         var detected = new bool[faces.Count * 4];
         int added = 0;
         LastLoopSizes.Clear();
+        LastUnwalkableLoops = 0;
         for (int i = 0; i < e2e.Length; i++)
         {
             if (detected[i] || e2e[i] != -1)
@@ -77,16 +88,34 @@ internal static class QuadHoleFiller
 
             var loopEdges = new List<int>();
             int cur = i;
+            bool walkable = true;
             while (!detected[cur])
             {
                 detected[cur] = true;
                 loopEdges.Add(cur);
                 cur = NextInFace(cur);
-                while (e2e[cur] != -1)
+
+                // Rotate around the vertex to the next boundary dedge. At a pinched (non-manifold) vertex the
+                // rotation can cycle without ever reaching one; bound it by the dedge count and give up on this
+                // loop instead of spinning forever (crease locks in -sharp mode produce such vertices).
+                int guard = e2e.Length;
+                while (e2e[cur] != -1 && guard-- > 0)
                 {
                     cur = e2e[cur];
                     cur = NextInFace(cur);
                 }
+
+                if (e2e[cur] != -1)
+                {
+                    walkable = false;
+                    break;
+                }
+            }
+
+            if (!walkable)
+            {
+                LastUnwalkableLoops++;
+                continue;
             }
 
             var loopVerts = new List<int>(loopEdges.Count);
@@ -96,7 +125,7 @@ internal static class QuadHoleFiller
             }
 
             LastLoopSizes.Add(loopVerts.Count);
-            if (loopVerts.Count < MaxLoopVertices)
+            if (loopVerts.Count < MaxLoopVertices && !IsOpening(isOpening, loopVerts, _o))
             {
                 added += FillLoop(loopVerts, quadEdges, faces);
             }
@@ -115,6 +144,137 @@ internal static class QuadHoleFiller
     internal static int LastOddTrianglesAdded { get; private set; }
 
     /// <summary>
+    /// Last-resort closer for short boundary loops that survive <see cref="Fill"/> and
+    /// <see cref="CloseOddBoundaryLoops"/> (typically at crease junctions in -sharp mode, where the dedge walk meets a
+    /// pinched vertex). Each closed loop of 3..<see cref="MaxLoopVertices"/>-1 vertices, found by following directed
+    /// boundary edges, is fanned from a new centre vertex: quads two loop vertices at a time, plus one triangle for an
+    /// odd loop. Loops through a vertex with more than one outgoing boundary edge are left alone, as are long loops
+    /// (genuine open boundaries). New faces run against the loop's boundary edges, so orientation stays consistent.
+    /// </summary>
+    public static QuadMesh CloseRemainingSmallLoops(QuadMesh mesh) => CloseRemainingSmallLoops(mesh, isOpening: null);
+
+    /// <summary><see cref="CloseRemainingSmallLoops(QuadMesh)"/>, skipping loops that are genuine input openings.</summary>
+    public static QuadMesh CloseRemainingSmallLoops(QuadMesh mesh, Func<IReadOnlyList<Vector3>, bool>? isOpening)
+    {
+        ArgumentNullException.ThrowIfNull(mesh);
+        var faces = new List<int[]>(mesh.FaceCount);
+        var directed = new HashSet<long>(PackedEdgeComparer.Instance);
+        for (int f = 0; f < mesh.FaceCount; f++)
+        {
+            int[] face = mesh.Face(f).ToArray();
+            faces.Add(face);
+            for (int j = 0; j < face.Length; j++)
+            {
+                directed.Add(Key(face[j], face[(j + 1) % face.Length]));
+            }
+        }
+
+        // Boundary half-edges (a -> b with no b -> a), indexed by their start vertex.
+        var outgoing = new Dictionary<int, List<int>>();
+        foreach (int[] face in faces)
+        {
+            for (int j = 0; j < face.Length; j++)
+            {
+                int a = face[j];
+                int b = face[(j + 1) % face.Length];
+                if (directed.Contains(Key(b, a)))
+                {
+                    continue;
+                }
+
+                if (!outgoing.TryGetValue(a, out List<int>? list))
+                {
+                    list = new List<int>(1);
+                    outgoing[a] = list;
+                }
+
+                list.Add(b);
+            }
+        }
+
+        var positions = new List<Vector3>(mesh.Positions);
+        var used = new HashSet<int>();
+        int closed = 0;
+        foreach (int start in outgoing.Keys.OrderBy(k => k))
+        {
+            if (used.Contains(start) || outgoing[start].Count != 1)
+            {
+                continue;
+            }
+
+            var loop = new List<int> { start };
+            int cur = outgoing[start][0];
+            bool ok = true;
+            while (cur != start)
+            {
+                if (loop.Count >= MaxLoopVertices || !outgoing.TryGetValue(cur, out List<int>? next) || next.Count != 1 || used.Contains(cur))
+                {
+                    ok = false;
+                    break;
+                }
+
+                loop.Add(cur);
+                cur = next[0];
+            }
+
+            if (!ok || loop.Count < 3 || IsOpening(isOpening, loop, mesh.Positions))
+            {
+                continue;
+            }
+
+            foreach (int v in loop)
+            {
+                used.Add(v);
+            }
+
+            Vector3 centre = Vector3.Zero;
+            foreach (int v in loop)
+            {
+                centre += positions[v];
+            }
+
+            int c = positions.Count;
+            positions.Add(centre / loop.Count);
+            int n = loop.Count;
+            int i0 = 0;
+            for (; i0 + 2 <= n; i0 += 2)
+            {
+                // Quad (c, v[i+2], v[i+1], v[i]) runs against the boundary edges v[i]->v[i+1]->v[i+2].
+                faces.Add(new[] { c, loop[(i0 + 2) % n], loop[i0 + 1], loop[i0] });
+            }
+
+            if (n % 2 == 1)
+            {
+                faces.Add(new[] { c, loop[0], loop[n - 1] });
+            }
+
+            closed++;
+        }
+
+        LastSmallLoopsClosed = closed;
+        return closed == 0 ? mesh : new QuadMesh(positions.ToArray(), faces);
+    }
+
+    private static bool IsOpening(Func<IReadOnlyList<Vector3>, bool>? isOpening, IReadOnlyList<int> loop, Vector3[] positions)
+    {
+        if (isOpening is null)
+        {
+            return false;
+        }
+
+        var p = new Vector3[loop.Count];
+        for (int i = 0; i < loop.Count; i++)
+        {
+            p[i] = positions[loop[i]];
+        }
+
+        return isOpening(p);
+    }
+
+    /// <summary>Loops closed by the last <see cref="CloseRemainingSmallLoops"/> call (diagnostic).</summary>
+    internal static int LastSmallLoopsClosed { get; private set; }
+
+    /// <summary>
     /// Robustness pass (run AFTER FixValence, on an all-quad mesh): closes any short ODD-length boundary loop
     /// that <see cref="Fill"/> left open. A quad mesh cannot tile an odd boundary, so at coarse resolution the
     /// integer extraction can leave small triangular holes — QuadriFlow leaves them too (its FixHoles routes
@@ -123,7 +283,10 @@ internal static class QuadHoleFiller
     /// even remainder, guaranteeing a watertight result at any resolution. No-op when every loop is even
     /// (the common case — and always, with the resolution headroom in <see cref="FaithfulPipeline"/>).
     /// </summary>
-    public static QuadMesh CloseOddBoundaryLoops(QuadMesh mesh)
+    public static QuadMesh CloseOddBoundaryLoops(QuadMesh mesh) => CloseOddBoundaryLoops(mesh, isOpening: null);
+
+    /// <summary><see cref="CloseOddBoundaryLoops(QuadMesh)"/>, skipping loops that are genuine input openings.</summary>
+    public static QuadMesh CloseOddBoundaryLoops(QuadMesh mesh, Func<IReadOnlyList<Vector3>, bool>? isOpening)
     {
         ArgumentNullException.ThrowIfNull(mesh);
         LastOddTrianglesAdded = 0;
@@ -148,7 +311,7 @@ internal static class QuadHoleFiller
         _n = ComputeVertexNormals(_o, faces);
         int[] e2e = BuildDedgeTwins(faces, _o.Length);
 
-        var quadEdges = new HashSet<long>();
+        var quadEdges = new HashSet<long>(PackedEdgeComparer.Instance);
         foreach (int[] q in faces)
         {
             for (int j = 0; j < 4; j++)
@@ -168,16 +331,29 @@ internal static class QuadHoleFiller
 
             var loopEdges = new List<int>();
             int cur = i;
+            bool walkable = true;
             while (!detected[cur])
             {
                 detected[cur] = true;
                 loopEdges.Add(cur);
                 cur = NextInFace(cur);
-                while (e2e[cur] != -1)
+                int guard = e2e.Length;
+                while (e2e[cur] != -1 && guard-- > 0)
                 {
                     cur = e2e[cur];
                     cur = NextInFace(cur);
                 }
+
+                if (e2e[cur] != -1)
+                {
+                    walkable = false;
+                    break;
+                }
+            }
+
+            if (!walkable)
+            {
+                continue;
             }
 
             // Even loops were handled by Fill; long loops are genuine open boundaries, not artifacts.
@@ -190,6 +366,11 @@ internal static class QuadHoleFiller
             foreach (int le in loopEdges)
             {
                 lv.Add(faces[le / 4][le % 4]);
+            }
+
+            if (IsOpening(isOpening, lv, _o))
+            {
+                continue;
             }
 
             // Cut one triangle (reversed winding, so its edges twin the boundary half-edges); this leaves an
@@ -432,7 +613,7 @@ internal static class QuadHoleFiller
     /// <summary>Directed-dedge twin map (face*4+corner → opposite dedge, −1 on a boundary).</summary>
     private static int[] BuildDedgeTwins(List<int[]> faces, int vertexCount)
     {
-        var dedgeOf = new Dictionary<long, int>(faces.Count * 4);
+        var dedgeOf = new Dictionary<long, int>(faces.Count * 4, PackedEdgeComparer.Instance);
         for (int f = 0; f < faces.Count; f++)
         {
             int[] q = faces[f];
